@@ -6,14 +6,15 @@
 # Pinned tags (e.g. image: foo:1.2.3) stay pinned - only floating tags such as
 # :latest move. Skip a project on a host with docker_update_skip_projects
 # (host or group var), e.g. NPM, which has its own npm-upgrade.yml with rollback.
+# Projects whose compose file is not on the host (e.g. stacks managed inside
+# Arcane, which reports container-internal paths) are left to that tool.
+# One failing project or host does not stop the rest.
 - name: Update Docker Compose images
   hosts: all
   serial: 1
   become: true
   gather_facts: false
-  vars:
-    docker_update_skip_projects: []
-    docker_prune_images: true
+  max_fail_percentage: 100
   tasks:
     - name: Look for Docker
       ansible.builtin.stat:
@@ -29,16 +30,33 @@
       register: compose_ls
       changed_when: false
 
+    - name: Check which compose files exist on this host
+      ansible.builtin.stat:
+        path: "{{ item.ConfigFiles.split(',')[0] }}"
+      loop: "{{ compose_ls.stdout | from_json }}"
+      loop_control:
+        label: "{{ item.Name }}"
+      register: compose_files
+
     - name: Build project list
       ansible.builtin.set_fact:
         compose_projects: >-
-          {{ compose_ls.stdout | from_json
-             | rejectattr('Name', 'in', docker_update_skip_projects)
+          {{ compose_files.results
+             | selectattr('stat.exists')
+             | map(attribute='item')
+             | rejectattr('Name', 'in', docker_update_skip_projects | default([]))
              | list }}
+        external_projects: >-
+          {{ compose_files.results
+             | rejectattr('stat.exists')
+             | map(attribute='item.Name') | list }}
 
     - name: Show projects found
       ansible.builtin.debug:
-        msg: "{{ compose_projects | map(attribute='Name') | list }}"
+        msg:
+          updating: "{{ compose_projects | map(attribute='Name') | list }}"
+          skipped_by_inventory: "{{ docker_update_skip_projects | default([]) }}"
+          managed_elsewhere: "{{ external_projects }}"
 
     - name: Pull newer images
       ansible.builtin.command: >-
@@ -52,6 +70,7 @@
         label: "{{ item.Name }}"
       register: pulls
       changed_when: false
+      ignore_errors: true
 
     - name: Recreate containers whose image changed
       ansible.builtin.command: >-
@@ -65,12 +84,13 @@
         label: "{{ item.Name }}"
       register: ups
       changed_when: "'Recreate' in ups.stderr or 'Started' in ups.stderr"
+      ignore_errors: true
 
     - name: Remove dangling images
       ansible.builtin.command: docker image prune -f
       register: prune
       changed_when: "'Total reclaimed space: 0B' not in prune.stdout"
-      when: docker_prune_images | bool
+      when: docker_prune_images | default(true) | bool
 
     - name: Containers now running
       ansible.builtin.command: 'docker ps --format "{% raw %}{{.Names}} {{.Image}} {{.Status}}{% endraw %}"'
