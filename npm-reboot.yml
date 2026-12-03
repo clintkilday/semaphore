@@ -16,6 +16,10 @@
       ansible.builtin.meta: end_play
       when: (iso_week | int) is odd and not (force_reboot | bool)
 
+    - name: Skip hosts that must not auto-reboot (auto_reboot false in inventory)
+      ansible.builtin.meta: end_host
+      when: not (auto_reboot | default(true) | bool)
+
     - name: Record current boot id
       ansible.builtin.command: cat /proc/sys/kernel/random/boot_id
       register: boot_before

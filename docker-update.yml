@@ -1,0 +1,82 @@
+---
+# Weekly Docker image update for every Compose project on the managed hosts.
+# Finds projects with `docker compose ls`, pulls newer images, recreates only
+# containers whose image changed, then removes dangling images.
+#
+# Pinned tags (e.g. image: foo:1.2.3) stay pinned - only floating tags such as
+# :latest move. Skip a project on a host with docker_update_skip_projects
+# (host or group var), e.g. NPM, which has its own npm-upgrade.yml with rollback.
+- name: Update Docker Compose images
+  hosts: all
+  serial: 1
+  become: true
+  gather_facts: false
+  vars:
+    docker_update_skip_projects: []
+    docker_prune_images: true
+  tasks:
+    - name: Look for Docker
+      ansible.builtin.stat:
+        path: /usr/bin/docker
+      register: docker_bin
+
+    - name: Skip hosts without Docker
+      ansible.builtin.meta: end_host
+      when: not docker_bin.stat.exists
+
+    - name: List Compose projects
+      ansible.builtin.command: docker compose ls --all --format json
+      register: compose_ls
+      changed_when: false
+
+    - name: Build project list
+      ansible.builtin.set_fact:
+        compose_projects: >-
+          {{ compose_ls.stdout | from_json
+             | rejectattr('Name', 'in', docker_update_skip_projects)
+             | list }}
+
+    - name: Show projects found
+      ansible.builtin.debug:
+        msg: "{{ compose_projects | map(attribute='Name') | list }}"
+
+    - name: Pull newer images
+      ansible.builtin.command: >-
+        docker compose -p {{ item.Name }}
+        {% for f in item.ConfigFiles.split(',') %}-f {{ f }} {% endfor %}
+        pull --quiet --ignore-pull-failures
+      args:
+        chdir: "{{ item.ConfigFiles.split(',')[0] | dirname }}"
+      loop: "{{ compose_projects }}"
+      loop_control:
+        label: "{{ item.Name }}"
+      register: pulls
+      changed_when: false
+
+    - name: Recreate containers whose image changed
+      ansible.builtin.command: >-
+        docker compose -p {{ item.Name }}
+        {% for f in item.ConfigFiles.split(',') %}-f {{ f }} {% endfor %}
+        up -d --remove-orphans
+      args:
+        chdir: "{{ item.ConfigFiles.split(',')[0] | dirname }}"
+      loop: "{{ compose_projects | selectattr('Status', 'search', 'running') | list }}"
+      loop_control:
+        label: "{{ item.Name }}"
+      register: ups
+      changed_when: "'Recreate' in ups.stderr or 'Started' in ups.stderr"
+
+    - name: Remove dangling images
+      ansible.builtin.command: docker image prune -f
+      register: prune
+      changed_when: "'Total reclaimed space: 0B' not in prune.stdout"
+      when: docker_prune_images | bool
+
+    - name: Containers now running
+      ansible.builtin.command: 'docker ps --format "{% raw %}{{.Names}} {{.Image}} {{.Status}}{% endraw %}"'
+      register: docker_ps
+      changed_when: false
+
+    - name: Show containers
+      ansible.builtin.debug:
+        var: docker_ps.stdout_lines
